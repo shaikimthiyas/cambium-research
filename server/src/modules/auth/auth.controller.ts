@@ -72,8 +72,15 @@ export class AuthController {
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Register a new user account with rotating refresh cookie' })
   @ApiResponse({ status: 201, description: 'User registered with JWT and HttpOnly refresh cookie' })
-  async register(@Body() dto: RegisterDto, @Res({ passthrough: true }) res: Response) {
-    const result = await this.authService.register(dto);
+  async register(
+    @Body() dto: RegisterDto,
+    @Res({ passthrough: true }) res: Response,
+    @Req() req?: Request,
+  ) {
+    const result = await this.authService.register(dto, {
+      userAgent: req?.headers?.['user-agent'] as string | undefined,
+      ip: req?.ip || req?.socket?.remoteAddress,
+    });
     this.setAuthCookies(res, result.token, result.refreshToken);
     return this.sanitizeAuthResponse(result);
   }
@@ -82,8 +89,15 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Login with username/email, sets HttpOnly refresh cookie' })
   @ApiResponse({ status: 200, description: 'Authenticated successfully with rotating token pair' })
-  async login(@Body() dto: LoginDto, @Res({ passthrough: true }) res: Response) {
-    const result = await this.authService.login(dto);
+  async login(
+    @Body() dto: LoginDto,
+    @Res({ passthrough: true }) res: Response,
+    @Req() req?: Request,
+  ) {
+    const result = await this.authService.login(dto, {
+      userAgent: req?.headers?.['user-agent'] as string | undefined,
+      ip: req?.ip || req?.socket?.remoteAddress,
+    });
     this.setAuthCookies(res, result.token, result.refreshToken);
     return this.sanitizeAuthResponse(result);
   }
@@ -92,8 +106,15 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Login with Google Auth, sets HttpOnly refresh cookie' })
   @ApiResponse({ status: 200, description: 'Google authenticated successfully' })
-  async googleLogin(@Body() dto: GoogleLoginDto, @Res({ passthrough: true }) res: Response) {
-    const result = await this.authService.googleLogin(dto);
+  async googleLogin(
+    @Body() dto: GoogleLoginDto,
+    @Res({ passthrough: true }) res: Response,
+    @Req() req?: Request,
+  ) {
+    const result = await this.authService.googleLogin(dto, {
+      userAgent: req?.headers?.['user-agent'] as string | undefined,
+      ip: req?.ip || req?.socket?.remoteAddress,
+    });
     this.setAuthCookies(res, result.token, result.refreshToken);
     return this.sanitizeAuthResponse(result);
   }
@@ -102,8 +123,15 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Verify ORCID iD record and issue signed Cambium JWT pair' })
   @ApiResponse({ status: 200, description: 'ORCID authenticated successfully' })
-  async orcidLogin(@Body() dto: OrcidLoginDto, @Res({ passthrough: true }) res: Response) {
-    const result = await this.authService.orcidLogin(dto);
+  async orcidLogin(
+    @Body() dto: OrcidLoginDto,
+    @Res({ passthrough: true }) res: Response,
+    @Req() req?: Request,
+  ) {
+    const result = await this.authService.orcidLogin(dto, {
+      userAgent: req?.headers?.['user-agent'] as string | undefined,
+      ip: req?.ip || req?.socket?.remoteAddress,
+    });
     this.setAuthCookies(res, result.token, result.refreshToken);
     return this.sanitizeAuthResponse(result);
   }
@@ -112,8 +140,15 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Exchange GitHub OAuth code and issue signed Cambium JWT pair' })
   @ApiResponse({ status: 200, description: 'GitHub authenticated successfully' })
-  async githubLogin(@Body() dto: GithubLoginDto, @Res({ passthrough: true }) res: Response) {
-    const result = await this.authService.githubLogin(dto);
+  async githubLogin(
+    @Body() dto: GithubLoginDto,
+    @Res({ passthrough: true }) res: Response,
+    @Req() req?: Request,
+  ) {
+    const result = await this.authService.githubLogin(dto, {
+      userAgent: req?.headers?.['user-agent'] as string | undefined,
+      ip: req?.ip || req?.socket?.remoteAddress,
+    });
     this.setAuthCookies(res, result.token, result.refreshToken);
     return this.sanitizeAuthResponse(result);
   }
@@ -211,8 +246,12 @@ export class AuthController {
   async revokeSessions(
     @CurrentUser() user: AuthenticatedUser,
     @Res({ passthrough: true }) res: Response,
+    @Req() req?: Request,
   ) {
-    const result = await this.authService.revokeAllSessions(user.id);
+    const result = await this.authService.revokeAllSessions(user.id, {
+      userAgent: req?.headers?.['user-agent'] as string | undefined,
+      ip: req?.ip || req?.socket?.remoteAddress,
+    });
     this.setAuthCookies(res, result.token, result.refreshToken);
     return {
       success: result.success,

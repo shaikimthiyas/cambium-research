@@ -3,11 +3,13 @@ import {
   BadRequestException,
   UnauthorizedException,
   NotFoundException,
+  ServiceUnavailableException,
   Logger,
   Optional,
+  Inject,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { IsNull, Repository } from 'typeorm';
+import { DataSource, IsNull, Repository } from 'typeorm';
 import * as bcrypt from 'bcryptjs';
 import * as jwt from 'jsonwebtoken';
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'crypto';
@@ -29,6 +31,12 @@ import { GoogleLoginDto } from './dto/google-login.dto';
 import { RedisService } from '../../common/redis/redis.service';
 import { EmailService } from '../email/email.service';
 import { getJwtSecret, getJwtRefreshSecret } from './jwt.config';
+import { decryptTotpSecret, verifyTotpCode } from './settings-security.controller';
+
+export interface AuthRequestMeta {
+  userAgent?: string;
+  ip?: string;
+}
 
 export interface TokenPair {
   accessToken: string;
@@ -45,6 +53,7 @@ export interface JwtTokenPayload {
   organizationId?: string | null;
   departmentId?: string | null;
   tokenVersion?: number;
+  sid?: string;
   jti: string;
   type: 'access' | 'refresh';
   iat?: number;
@@ -69,9 +78,58 @@ export class AuthService {
     private readonly otpRepo?: Repository<AuthVerificationOtp>,
     @Optional()
     private readonly emailService?: EmailService,
+    @Optional()
+    @Inject(DataSource)
+    private readonly dataSource?: DataSource,
   ) {}
 
-  async register(dto: RegisterDto) {
+  private deriveDeviceLabel(userAgent?: string): string {
+    const ua = String(userAgent || '').toLowerCase();
+    if (ua.includes('edg/')) return 'Edge Browser Session';
+    if (ua.includes('chrome/')) return 'Chrome Browser Session';
+    if (ua.includes('firefox/')) return 'Firefox Browser Session';
+    if (ua.includes('safari/')) return 'Safari Browser Session';
+    return 'Web Browser Session';
+  }
+
+  private maskIpPrefix(rawIp?: string): string {
+    const clean = String(rawIp || '').trim();
+    if (clean.includes('.')) {
+      const parts = clean.split('.');
+      if (parts.length >= 3) return `${parts.slice(0, 3).join('.')}.*`;
+    }
+    return 'masked';
+  }
+
+  private async createUserSession(userId: string, meta?: AuthRequestMeta): Promise<string | undefined> {
+    if (!this.dataSource?.isInitialized) return undefined;
+    try {
+      const rows = await this.dataSource.query(
+        `INSERT INTO public.user_sessions (user_id, device_label, ip_prefix, user_agent, created_at, last_seen_at)
+         VALUES ($1, $2, $3, $4, NOW(), NOW())
+         RETURNING id`,
+        [
+          userId,
+          this.deriveDeviceLabel(meta?.userAgent),
+          this.maskIpPrefix(meta?.ip),
+          String(meta?.userAgent || '').slice(0, 500) || null,
+        ],
+      );
+      return rows?.[0]?.id;
+    } catch (err: any) {
+      this.logger.warn(`Failed to record user_sessions row: ${err?.message}`);
+      return undefined;
+    }
+  }
+
+  private async revokeAllDbSessions(userId: string): Promise<void> {
+    if (!this.dataSource?.isInitialized) return;
+    await this.dataSource
+      .query(`UPDATE public.user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`, [userId])
+      .catch(() => {});
+  }
+
+  async register(dto: RegisterDto, meta?: AuthRequestMeta) {
     const existing = await this.userRepo
       .createQueryBuilder('user')
       .where('LOWER(user.username) = LOWER(:username)', { username: dto.username })
@@ -84,31 +142,124 @@ export class AuthService {
       );
     }
 
+    // Validate optional organization invite token BEFORE creating the user account
+    let pendingInvite: { id: string; organization_id: string | null; role: string; email: string } | null = null;
+    if (dto.inviteToken && this.dataSource?.isInitialized) {
+      const tokenHash = createHash('sha256').update(dto.inviteToken.trim()).digest('hex');
+      const rows = await this.dataSource.query(
+        `SELECT id, organization_id, role, email
+         FROM public.organization_invites
+         WHERE token_hash = $1 AND status = 'PENDING' AND expires_at > NOW()
+         LIMIT 1`,
+        [tokenHash],
+      );
+      if (!rows?.[0]) {
+        throw new BadRequestException('Invitation token is invalid or expired.');
+      }
+      if (String(rows[0].email).toLowerCase() !== dto.email.trim().toLowerCase()) {
+        throw new BadRequestException('Invitation token does not match the provided email address.');
+      }
+      pendingInvite = rows[0];
+    }
+
     const salt = await bcrypt.genSalt(12);
     const passwordHash = await bcrypt.hash(dto.password, salt);
 
     const interests = await this.resolveInterests(dto.researchInterests);
 
     const sanitizedFullName = (dto.fullName || dto.username || 'Scholar').trim().slice(0, 100);
-    const user = this.userRepo.create({
-      username: dto.username.toLowerCase().slice(0, 50),
-      fullName: sanitizedFullName,
-      email: dto.email.toLowerCase().slice(0, 255),
-      passwordHash,
-      institution: dto.institution,
-      researchInterests: interests,
-    });
+    const allowedInviteRoles = new Set<string>(
+      Object.values(UserRole).filter((r) => r !== UserRole.SUPER_ADMIN),
+    );
+    const invitedRole =
+      pendingInvite?.role && allowedInviteRoles.has(pendingInvite.role)
+        ? (pendingInvite.role as UserRole)
+        : UserRole.RESEARCHER;
 
     let saved: User;
-    try {
-      saved = await this.userRepo.save(user);
-    } catch (err: any) {
-      if (err?.code === '23505') {
-        throw new BadRequestException('Registration unavailable with the provided account details');
+    if (pendingInvite && this.dataSource?.isInitialized) {
+      const executeWithInvite = async (
+        query: (sql: string, params?: any[]) => Promise<any>,
+        saveUser: (entity: User) => Promise<User>,
+        createUser: (data: Partial<User>) => User,
+      ) => {
+        const redeemedRows = await query(
+          `UPDATE public.organization_invites
+           SET status = 'ACCEPTED'
+           WHERE id = $1 AND status = 'PENDING' AND expires_at > NOW()
+           RETURNING id, organization_id, role`,
+          [pendingInvite!.id],
+        );
+        if (!redeemedRows?.[0]) {
+          throw new BadRequestException('Invitation token has already been used or expired.');
+        }
+
+        const effectiveOrgId = redeemedRows[0].organization_id || pendingInvite!.organization_id || undefined;
+        const rawInviteRole = redeemedRows[0].role || pendingInvite!.role;
+        const effectiveRole =
+          rawInviteRole && allowedInviteRoles.has(rawInviteRole)
+            ? (rawInviteRole as UserRole)
+            : invitedRole;
+
+        const userEntity = createUser({
+          username: dto.username.toLowerCase().slice(0, 50),
+          fullName: sanitizedFullName,
+          email: dto.email.toLowerCase().slice(0, 255),
+          passwordHash,
+          institution: dto.institution,
+          role: effectiveRole,
+          organizationId: effectiveOrgId,
+          researchInterests: interests,
+        });
+
+        try {
+          return await saveUser(userEntity);
+        } catch (err: any) {
+          if (err?.code === '23505') {
+            throw new BadRequestException('Registration unavailable with the provided account details');
+          }
+          this.logger.error(`Registration save failed: ${err?.message || err}`);
+          throw err;
+        }
+      };
+
+      if (typeof (this.dataSource as any).transaction === 'function') {
+        saved = await this.dataSource.transaction(async (manager) =>
+          executeWithInvite(
+            (sql, params) => manager.query(sql, params),
+            (entity) => manager.save(User, entity),
+            (data) => manager.create(User, data),
+          ),
+        );
+      } else {
+        saved = await executeWithInvite(
+          (sql, params) => this.dataSource!.query(sql, params),
+          (entity) => this.userRepo.save(entity),
+          (data) => this.userRepo.create(data),
+        );
       }
-      this.logger.error(`Registration save failed: ${err?.message || err}`);
-      throw err;
+    } else {
+      const user = this.userRepo.create({
+        username: dto.username.toLowerCase().slice(0, 50),
+        fullName: sanitizedFullName,
+        email: dto.email.toLowerCase().slice(0, 255),
+        passwordHash,
+        institution: dto.institution,
+        researchInterests: interests,
+      });
+
+      try {
+        saved = await this.userRepo.save(user);
+      } catch (err: any) {
+        if (err?.code === '23505') {
+          throw new BadRequestException('Registration unavailable with the provided account details');
+        }
+        this.logger.error(`Registration save failed: ${err?.message || err}`);
+        throw err;
+      }
     }
+
+    const sessionId = await this.createUserSession(saved.id, meta);
     const tokens = this.generateTokenPair(
       saved.id,
       saved.email,
@@ -117,6 +268,7 @@ export class AuthService {
       saved.organizationId,
       saved.departmentId,
       saved.tokenVersion ?? 1,
+      sessionId,
     );
 
     return {
@@ -139,7 +291,7 @@ export class AuthService {
     };
   }
 
-  async login(dto: LoginDto) {
+  async login(dto: LoginDto, meta?: AuthRequestMeta) {
     const identifier = (dto.username || dto.email)?.trim().toLowerCase();
     if (!identifier) {
       throw new BadRequestException('Please provide username or email');
@@ -243,6 +395,39 @@ export class AuthService {
       );
     }
 
+    // Enforce RFC 6238 TOTP two-factor authentication when enabled on the account (fail closed)
+    if (this.dataSource?.isInitialized) {
+      let totpRows: any[];
+      try {
+        totpRows = await this.dataSource.query(
+          `SELECT totp_enabled, totp_secret FROM public.users WHERE id = $1 LIMIT 1`,
+          [user.id],
+        );
+      } catch (err: any) {
+        this.logger.error(`TOTP state lookup failed during login for ${user.id}: ${err?.message}`);
+        throw new ServiceUnavailableException('Unable to verify two-factor authentication state.');
+      }
+
+      if (totpRows?.[0]?.totp_enabled && totpRows?.[0]?.totp_secret) {
+        if (!dto.totpCode) {
+          throw new UnauthorizedException({
+            code: 'TOTP_REQUIRED',
+            message: 'Two-factor authentication code is required.',
+          });
+        }
+        let secret: string;
+        try {
+          secret = decryptTotpSecret(totpRows[0].totp_secret);
+        } catch (err: any) {
+          this.logger.error(`Failed to decrypt TOTP secret for ${user.id}: ${err?.message}`);
+          throw new ServiceUnavailableException('Unable to verify two-factor authentication secret.');
+        }
+        if (!verifyTotpCode(secret, dto.totpCode)) {
+          return handleFailedAttempt();
+        }
+      }
+    }
+
     // Reset failed login attempts on valid authentication
     try {
       if (typeof (this.redisService as any)?.resetFailedLogins === 'function') {
@@ -252,6 +437,7 @@ export class AuthService {
       // Non-blocking
     }
 
+    const sessionId = await this.createUserSession(user.id, meta);
     const tokens = this.generateTokenPair(
       user.id,
       user.email,
@@ -260,6 +446,7 @@ export class AuthService {
       user.organizationId,
       user.departmentId,
       user.tokenVersion ?? 1,
+      sessionId,
     );
 
     return {
@@ -281,7 +468,7 @@ export class AuthService {
     };
   }
 
-  async googleLogin(dtoOrToken: string | GoogleLoginDto) {
+  async googleLogin(dtoOrToken: string | GoogleLoginDto, meta?: AuthRequestMeta) {
     let email: string = '';
     let fullName: string = '';
     let photoUrl: string | undefined = undefined;
@@ -406,6 +593,7 @@ export class AuthService {
     }
 
     const effectiveRole = user.role || UserRole.RESEARCHER;
+    const sessionId = await this.createUserSession(user.id, meta);
     const tokens = this.generateTokenPair(
       user.id,
       user.email,
@@ -414,6 +602,7 @@ export class AuthService {
       user.organizationId,
       user.departmentId,
       user.tokenVersion ?? 1,
+      sessionId,
     );
 
     return {
@@ -441,25 +630,21 @@ export class AuthService {
    * Verifies ORCID iD record via ORCID Public API v3.0 (when reachable), provisions or finds
    * the corresponding Cambium scholar profile, and issues a real rotating JWT pair.
    */
-  async orcidLogin(dto: OrcidLoginDto) {
+  async orcidLogin(dto: OrcidLoginDto, meta?: AuthRequestMeta) {
     const cleanOrcid = dto.orcid.trim().toUpperCase();
     if (!/^\d{4}-\d{4}-\d{4}-\d{3}[\dX]$/.test(cleanOrcid)) {
       throw new BadRequestException('Invalid ORCID iD format. Expected XXXX-XXXX-XXXX-XXXX.');
     }
 
     const isProd = process.env.NODE_ENV === 'production';
+    const allowDevBypass = !isProd && process.env.ALLOW_DEV_ORCID_BYPASS === 'true';
     const orcidClientId = process.env.ORCID_CLIENT_ID?.trim();
     const orcidClientSecret = process.env.ORCID_CLIENT_SECRET?.trim();
 
     let resolvedName = dto.fullName?.trim() || 'ORCID Research Scholar';
     const resolvedInstitution = dto.institution?.trim() || 'ORCID Verified Registry';
 
-    if (isProd) {
-      if (!orcidClientId || !orcidClientSecret || !dto.code) {
-        throw new UnauthorizedException(
-          'ORCID OAuth 2.0 verification is required in production. Unverified ORCID iD sign-in is disabled.',
-        );
-      }
+    if (orcidClientId && orcidClientSecret && dto.code) {
       const tokenRes = await fetch('https://orcid.org/oauth/token', {
         method: 'POST',
         headers: {
@@ -485,33 +670,7 @@ export class AuthService {
       if (tokenData.name) {
         resolvedName = String(tokenData.name).trim();
       }
-    } else if (orcidClientId && orcidClientSecret && dto.code) {
-      const tokenRes = await fetch('https://orcid.org/oauth/token', {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: new URLSearchParams({
-          client_id: orcidClientId,
-          client_secret: orcidClientSecret,
-          grant_type: 'authorization_code',
-          code: dto.code,
-          ...(dto.redirectUri ? { redirect_uri: dto.redirectUri } : {}),
-        }).toString(),
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!tokenRes.ok) {
-        throw new UnauthorizedException('ORCID OAuth 2.0 authorization code exchange failed.');
-      }
-      const tokenData: any = await tokenRes.json();
-      if (!tokenData?.access_token || String(tokenData?.orcid || '').toUpperCase() !== cleanOrcid) {
-        throw new UnauthorizedException('ORCID OAuth 2.0 identity mismatch.');
-      }
-      if (tokenData.name) {
-        resolvedName = String(tokenData.name).trim();
-      }
-    } else {
+    } else if (allowDevBypass) {
       try {
         const response = await fetch(`https://pub.orcid.org/v3.0/${cleanOrcid}/person`, {
           headers: { Accept: 'application/json' },
@@ -526,8 +685,12 @@ export class AuthService {
           }
         }
       } catch {
-        // Non-production offline fallback when ORCID registry cannot be reached
+        // Explicit dev bypass offline fallback when ORCID registry cannot be reached
       }
+    } else {
+      throw new UnauthorizedException(
+        'ORCID OAuth 2.0 verification is required. Unverified ORCID iD sign-in is disabled.',
+      );
     }
 
     const canonicalEmail = `${cleanOrcid.replace(/-/g, '').toLowerCase()}@orcid.cambium.scholar`;
@@ -604,6 +767,7 @@ export class AuthService {
     }
 
     const effectiveRole = user.role || UserRole.RESEARCHER;
+    const sessionId = await this.createUserSession(user.id, meta);
     const tokens = this.generateTokenPair(
       user.id,
       user.email,
@@ -612,6 +776,7 @@ export class AuthService {
       user.organizationId,
       user.departmentId,
       user.tokenVersion ?? 1,
+      sessionId,
     );
 
     return {
@@ -657,16 +822,51 @@ export class AuthService {
       throw new UnauthorizedException('Invalid token type for refresh session');
     }
 
-    // Check Redis revocation blacklist
-    const isRevoked = await this.redisService.isBlacklisted(decoded.jti);
-    if (isRevoked) {
-      throw new UnauthorizedException('Refresh token has been revoked or invalidated');
+    // Check per-device session revocation when sid is embedded in refresh token (fail closed)
+    if (decoded.sid && this.dataSource?.isInitialized) {
+      let sRows: any[];
+      try {
+        sRows = await this.dataSource.query(
+          `SELECT revoked_at FROM public.user_sessions WHERE id = $1 AND user_id = $2 LIMIT 1`,
+          [decoded.sid, decoded.id],
+        );
+      } catch (err: any) {
+        this.logger.error(`Failed to verify user_sessions row for ${decoded.sid}: ${err?.message}`);
+        throw new ServiceUnavailableException('Unable to verify device session status.');
+      }
+      if (!sRows?.[0] || sRows[0].revoked_at) {
+        throw new UnauthorizedException('This device session has been revoked. Please sign in again.');
+      }
+      await this.dataSource.query(
+        `UPDATE public.user_sessions SET last_seen_at = NOW() WHERE id = $1`,
+        [decoded.sid],
+      );
     }
 
-    // Invalidate old refresh token jti immediately (Zero-Trust Rotation)
+    // Atomic check-and-mark revocation in Redis to prevent concurrent refresh replay races (CAN-07)
     const nowSec = Math.floor(Date.now() / 1000);
     const remainingTtl = decoded.exp ? Math.max(decoded.exp - nowSec, 60) : 7 * 24 * 3600;
-    await this.redisService.blacklistJti(decoded.jti, remainingTtl);
+    try {
+      if (typeof (this.redisService as any)?.setIfNotExists === 'function') {
+        const claimed = await this.redisService.setIfNotExists(
+          `blacklist:jti:${decoded.jti}`,
+          'revoked',
+          remainingTtl,
+        );
+        if (!claimed) {
+          throw new UnauthorizedException('Refresh token has been revoked or invalidated');
+        }
+      } else {
+        const isRevoked = await this.redisService.isBlacklisted(decoded.jti);
+        if (isRevoked) {
+          throw new UnauthorizedException('Refresh token has been revoked or invalidated');
+        }
+        await this.redisService.blacklistJti(decoded.jti, remainingTtl);
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedException) throw err;
+      throw new ServiceUnavailableException('Unable to verify refresh token revocation state.');
+    }
 
     // Fetch user to confirm account active
     const user = await this.userRepo.findOne({
@@ -692,7 +892,7 @@ export class AuthService {
       }
     }
 
-    // Issue brand new token pair preserving current tokenVersion
+    // Issue brand new token pair preserving current tokenVersion and device session ID
     const newTokens = this.generateTokenPair(
       user.id,
       user.email,
@@ -701,6 +901,7 @@ export class AuthService {
       user.organizationId,
       user.departmentId,
       user.tokenVersion ?? 1,
+      decoded.sid,
     );
 
     return {
@@ -733,6 +934,14 @@ export class AuthService {
           const nowSec = Math.floor(Date.now() / 1000);
           const remainingTtl = Math.max(decoded.exp - nowSec, 60);
           await this.redisService.blacklistJti(decoded.jti, remainingTtl);
+        }
+        if (decoded?.sid && decoded?.id && this.dataSource?.isInitialized) {
+          await this.dataSource
+            .query(`UPDATE public.user_sessions SET revoked_at = NOW() WHERE id = $1 AND user_id = $2`, [
+              decoded.sid,
+              decoded.id,
+            ])
+            .catch(() => {});
         }
       } catch (err) {
         // Silently continue
@@ -825,6 +1034,7 @@ export class AuthService {
     user.passwordHash = await bcrypt.hash(dto.newPassword, salt);
     user.tokenVersion = (user.tokenVersion || 1) + 1;
     await this.userRepo.save(user);
+    await this.revokeAllDbSessions(user.id);
 
     return {
       success: true,
@@ -850,6 +1060,7 @@ export class AuthService {
     organizationId?: string | null,
     departmentId?: string | null,
     tokenVersion = 1,
+    sessionId?: string,
   ): TokenPair {
     const accessJti = randomUUID();
     const refreshJti = randomUUID();
@@ -863,6 +1074,7 @@ export class AuthService {
         organizationId: organizationId || null,
         departmentId: departmentId || null,
         tokenVersion,
+        ...(sessionId ? { sid: sessionId } : {}),
         jti: accessJti,
         type: 'access',
       },
@@ -879,6 +1091,7 @@ export class AuthService {
         organizationId: organizationId || null,
         departmentId: departmentId || null,
         tokenVersion,
+        ...(sessionId ? { sid: sessionId } : {}),
         jti: refreshJti,
         type: 'refresh',
       },
@@ -1022,8 +1235,12 @@ export class AuthService {
       }
 
       if (record.expiresAt.getTime() < Date.now()) {
-        record.usedAt = new Date();
-        await this.otpRepo.save(record);
+        await this.otpRepo
+          .createQueryBuilder()
+          .update(AuthVerificationOtp)
+          .set({ usedAt: new Date() })
+          .where('id = :id AND used_at IS NULL', { id: record.id })
+          .execute();
         throw new UnauthorizedException('Verification code has expired. Please request a new code.');
       }
 
@@ -1032,13 +1249,29 @@ export class AuthService {
       }
 
       if (!this.safeCompareHex(candidateHash, record.otpHash)) {
-        record.attempts += 1;
-        await this.otpRepo.save(record);
+        await this.otpRepo
+          .createQueryBuilder()
+          .update(AuthVerificationOtp)
+          .set({ attempts: () => 'attempts + 1' })
+          .where('id = :id AND used_at IS NULL AND attempts < 5', { id: record.id })
+          .execute();
         throw new UnauthorizedException('Invalid verification code.');
       }
 
-      record.usedAt = new Date();
-      await this.otpRepo.save(record);
+      // Atomic conditional consume prevents concurrent OTP replay races (CAN-07)
+      const consumeRes = await this.otpRepo
+        .createQueryBuilder()
+        .update(AuthVerificationOtp)
+        .set({ usedAt: new Date() })
+        .where('id = :id', { id: record.id })
+        .andWhere('used_at IS NULL')
+        .andWhere('expires_at > NOW()')
+        .andWhere('attempts < 5')
+        .execute();
+
+      if (!consumeRes?.affected) {
+        throw new UnauthorizedException('Verification code has already been used or expired.');
+      }
 
       const resetJti = randomUUID();
       const resetToken = jwt.sign(
@@ -1138,6 +1371,7 @@ export class AuthService {
     user.passwordHash = await bcrypt.hash(dto.newPassword, salt);
     user.tokenVersion = (user.tokenVersion ?? 1) + 1;
     await this.userRepo.save(user);
+    await this.revokeAllDbSessions(user.id);
 
     const nowSec = Math.floor(Date.now() / 1000);
     const remainingTtl = decoded.exp ? Math.max(decoded.exp - nowSec, 60) : 600;
@@ -1152,7 +1386,7 @@ export class AuthService {
   /**
    * Exchanges a GitHub OAuth authorization code for verified GitHub identity and issues Cambium JWTs.
    */
-  async githubLogin(dto: GithubLoginDto) {
+  async githubLogin(dto: GithubLoginDto, meta?: AuthRequestMeta) {
     const clientId = process.env.GITHUB_CLIENT_ID;
     const clientSecret = process.env.GITHUB_CLIENT_SECRET;
     if (!clientId || !clientSecret) {
@@ -1260,6 +1494,7 @@ export class AuthService {
       throw new UnauthorizedException(`Account is ${user.status.toLowerCase()}. Please contact your institutional administrator.`);
     }
 
+    const sessionId = await this.createUserSession(user.id, meta);
     const tokens = this.generateTokenPair(
       user.id,
       user.email,
@@ -1268,6 +1503,7 @@ export class AuthService {
       user.organizationId,
       user.departmentId,
       user.tokenVersion ?? 1,
+      sessionId,
     );
 
     return {
@@ -1314,7 +1550,7 @@ export class AuthService {
    * Immediately invalidates all existing JWT sessions for a user by incrementing tokenVersion,
    * and returns a fresh access/refresh token pair for the caller's active device.
    */
-  async revokeAllSessions(userId: string) {
+  async revokeAllSessions(userId: string, meta?: AuthRequestMeta) {
     const user = await this.userRepo.findOne({
       where: { id: userId },
       relations: { researchInterests: true },
@@ -1325,6 +1561,8 @@ export class AuthService {
 
     user.tokenVersion = (user.tokenVersion || 1) + 1;
     await this.userRepo.save(user);
+    await this.revokeAllDbSessions(user.id);
+    const newSessionId = await this.createUserSession(user.id, meta);
 
     const tokens = this.generateTokenPair(
       user.id,
@@ -1334,6 +1572,7 @@ export class AuthService {
       user.organizationId,
       user.departmentId,
       user.tokenVersion,
+      newSessionId,
     );
     return {
       success: true,
